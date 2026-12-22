@@ -13,7 +13,7 @@ const money = value => new Intl.NumberFormat('en-US', { maximumFractionDigits: 2
 const percent = (value, signed = false) => `${signed && value > 0 ? '+' : ''}${(value * 100).toFixed(2)}%`;
 const date = value => new Date(value).toISOString().slice(0, 10);
 let manifest, dataset, datasetMeta, datasetHash, reviewed, lastRun, revision = 0, loadingRequest = 0;
-let interpretationRequest, agentTask;
+let interpretationRequest, agentTask, chartIndex = null;
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -26,6 +26,28 @@ function notice(message, error = false) {
   $('notice').textContent = message;
   $('notice').classList.toggle('error', error);
   $('notice').hidden = !message;
+}
+
+function actionStatus(message = '') {
+  showStatus('action-status', message);
+}
+
+function showStatus(id, message) {
+  $(id).textContent = message;
+  if (message) $(id).scrollIntoView({ block: 'nearest' });
+}
+
+function reveal(target, heading) {
+  heading.focus({ preventScroll: true });
+  target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
+}
+
+function setReviewed(ready) {
+  $('review-box').hidden = !ready;
+  $('draft-label').textContent = ready ? 'REVIEWED' : 'DRAFT';
+  $('draft-label').classList.toggle('reviewed', ready);
+  $('review-button').classList.toggle('primary', !ready);
+  $('review-button').classList.toggle('secondary', ready);
 }
 
 function formError(message = '') {
@@ -48,9 +70,10 @@ function invalidate(keepAgentTask = false) {
   revision++;
   reviewed = null;
   lastRun = null;
-  $('review-box').hidden = true;
-  $('draft-label').textContent = 'DRAFT';
-  $('draft-label').classList.remove('reviewed');
+  chartIndex = null;
+  actionStatus();
+  $('form-status').textContent = '';
+  setReviewed(false);
   $('report-results').hidden = true;
   $('empty-report').hidden = false;
   $('share-fallback').hidden = true;
@@ -82,6 +105,7 @@ async function loadDataset(resetDates = false) {
   $('retry-data').hidden = true;
   $('data-status-text').textContent = 'Loading historical dataset…';
   $('data-status').classList.remove('negative');
+  $('data-status').firstElementChild.className = 'status-dot loading';
   try {
     if (!manifest) {
       const response = await fetch('./data/manifest.json');
@@ -109,11 +133,13 @@ async function loadDataset(resetDates = false) {
       if (resetDates || !input.value) input.value = fallback;
     }
     $('data-status-text').textContent = `${parsed.candles.length} daily candles · ${start} to ${end}`;
+    $('data-status').firstElementChild.className = 'status-dot';
     $('review-button').disabled = false;
   } catch (error) {
     if (request !== loadingRequest) return;
     $('data-status-text').textContent = error.message;
     $('data-status').classList.add('negative');
+    $('data-status').firstElementChild.className = 'status-dot failed';
     $('retry-data').hidden = false;
   }
 }
@@ -174,11 +200,9 @@ function showReview(interpreted) {
     addDefinition($('rule-details'), 'Costs per side', `${reviewed.options.feeBps} bps fee + ${reviewed.options.slippageBps} bps slippage`);
     addDefinition($('rule-details'), 'Interpreter', interpretationLabel(interpreted.provenance));
     $('interpretation-warning').hidden = interpreted.provenance.kind === 'rules';
-    $('review-box').hidden = false;
-    $('draft-label').textContent = 'REVIEWED';
-    $('draft-label').classList.add('reviewed');
+    setReviewed(true);
     $('run-button').disabled = false;
-    $('review-title').focus();
+    reveal($('review-box'), $('review-title'));
 }
 
 function interpretationLabel(provenance) {
@@ -234,11 +258,12 @@ async function runReviewed() {
   try {
     if (current.revision !== revision) return;
     const result = runBacktest(dataset.candles, current.spec, current.options);
+    chartIndex = null;
+    actionStatus();
+    $('share-fallback').hidden = true;
     lastRun = { result, spec: current.spec, options: current.options, interpretation: current.interpretation, dataset: { symbol: dataset.symbol, interval: dataset.interval, source: dataset.source || datasetMeta.source, start: date(dataset.candles[0].time), end: date(dataset.candles.at(-1).time), bars: dataset.candles.length, sha256: datasetHash } };
     renderReport(lastRun);
-    notice('Backtest complete. Inspect the equity curve, completed trades, and execution assumptions.');
-    $('report-title').focus({ preventScroll: true });
-    $('report-title').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
+    reveal($('report-title'), $('report-title'));
   } catch (error) {
     formError(error.message);
     $('report-status').textContent = 'TEST FAILED';
@@ -276,41 +301,87 @@ function renderReport(run) {
   selectReportTab('equity', false);
 }
 
+const compact = value => new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 5 }).format(value);
+
+function chartTicks(low, high) {
+  const rough = (high - low || high * .05 || 1) / 4, power = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].find(factor => factor * power >= rough) * power;
+  const first = Math.floor(low / step), last = Math.max(Math.ceil(high / step), first + 1);
+  return Array.from({ length: last - first + 1 }, (_, index) => Number(((first + index) * step).toPrecision(12)));
+}
+
 function drawChart(points) {
   const width = Math.round($('equity-chart').getBoundingClientRect().width);
   if (!width) return;
-  const NS = 'http://www.w3.org/2000/svg', height = width < 400 ? 230 : 280, left = 48, right = 12, top = 12, bottom = 34;
+  const start = lastRun.options.initialCash;
+  const values = [start, ...points.flatMap(point => [point.equity, point.benchmark])];
+  const ticks = chartTicks(Math.min(...values), Math.max(...values)), labels = ticks.map(compact);
+  const min = ticks[0], max = ticks.at(-1);
+  const NS = 'http://www.w3.org/2000/svg', height = width < 400 ? 230 : 280, right = 12, top = 12, bottom = 34;
+  const left = Math.max(48, Math.max(...labels.map(label => label.length)) * 7.5 + 12);
   const svg = document.createElementNS(NS, 'svg');
-  const values = points.flatMap(point => [point.equity, point.benchmark]);
-  const low = Math.min(...values), high = Math.max(...values), padding = (high - low || high * .05 || 1) * .12;
-  const min = low - padding, max = high + padding;
   const x = i => left + i / Math.max(points.length - 1, 1) * (width - left - right);
   const y = value => top + (max - value) / (max - min) * (height - top - bottom);
+  const identical = points.every(point => Math.abs(point.equity - point.benchmark) < .005);
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', `Equity in USDT for ${points.length} daily observations. Strategy equity at the first daily close is ${money(points[0].equity)} and ends at ${money(points.at(-1).equity)}; buy and hold ends at ${money(points.at(-1).benchmark)}.`);
+  svg.setAttribute('aria-hidden', 'true');
+  $('chart-summary').textContent = `Equity in USDT for ${points.length} daily observations. Strategy equity at the first daily close is ${money(points[0].equity)} and ends at ${money(points.at(-1).equity)}; buy and hold ends at ${money(points.at(-1).benchmark)}. Use the arrow keys to read values by date.`;
+  $('legend-strategy').textContent = identical ? 'Strategy and buy & hold (identical), after costs' : 'Strategy, after costs';
+  $('legend-benchmark').hidden = identical;
+  $('legend-start').textContent = `Starting capital, ${compact(start)}`;
   function element(tag, attributes, text) {
     const item = document.createElementNS(NS, tag);
     for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, value);
     if (text !== undefined) item.textContent = text;
     svg.append(item);
+    return item;
   }
-  for (let i = 0; i < 5; i++) {
-    const value = min + (max - min) * i / 4, pos = y(value);
+  ticks.forEach((value, i) => {
+    const pos = y(value);
     element('line', { x1: left, x2: width - right, y1: pos, y2: pos, stroke: '#2a363b', 'stroke-width': 1 });
-    element('text', { x: left - 9, y: pos + 4, fill: 'var(--muted)', 'font-size': 12, 'text-anchor': 'end', 'font-family': 'inherit' }, new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(value));
-  }
+    element('text', { x: left - 9, y: pos + 4, fill: 'var(--muted)', 'font-size': 12, 'text-anchor': 'end', 'font-family': 'inherit' }, labels[i]);
+  });
+  element('line', { x1: left, x2: width - right, y1: y(start), y2: y(start), stroke: 'var(--control-line)', 'stroke-width': 1 });
   const dateTicks = width < 400 ? 3 : 4;
   for (let i = 0; i < dateTicks; i++) {
     const index = Math.round(i / (dateTicks - 1) * (points.length - 1));
     element('text', { x: x(index), y: height - 10, fill: 'var(--muted)', 'font-size': 12, 'text-anchor': i === 0 ? 'start' : i === dateTicks - 1 ? 'end' : 'middle' }, new Date(points[index].time).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }));
   }
-  for (const [key, color, dashed] of [['benchmark', '#82969d', true], ['equity', '#b8e5cb', false]]) {
+  const series = identical ? [['equity', 'var(--mint)', false]] : [['benchmark', 'var(--benchmark)', true], ['equity', 'var(--mint)', false]];
+  for (const [key, color, dashed] of series) {
     const attributes = { d: points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(2)},${y(point[key]).toFixed(2)}`).join(' '), stroke: color, 'stroke-width': 2, fill: 'none', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' };
     if (dashed) attributes['stroke-dasharray'] = '4 5';
     element('path', attributes);
   }
-  $('equity-chart').replaceChildren(svg);
+  const guide = element('line', { y1: top, y2: height - bottom, stroke: 'var(--muted)', 'stroke-width': 1 });
+  const markers = series.map(([key, color]) => [key, element('circle', { r: 4, fill: color, stroke: 'var(--surface)', 'stroke-width': 2 })]);
+  const chart = $('equity-chart');
+  const select = index => {
+    const active = index !== null, shown = active ? Math.min(Math.max(index, 0), points.length - 1) : points.length - 1, point = points[shown];
+    chartIndex = active ? shown : null;
+    for (const item of [guide, ...markers.map(marker => marker[1])]) item.style.display = active ? '' : 'none';
+    guide.setAttribute('x1', x(shown));
+    guide.setAttribute('x2', x(shown));
+    for (const [key, marker] of markers) { marker.setAttribute('cx', x(shown)); marker.setAttribute('cy', y(point[key])); }
+    const text = `${date(point.time)} · Strategy ${money(point.equity)} · Buy & hold ${money(point.benchmark)}`;
+    $('chart-readout').textContent = text.split(' · ').map(part => part.replaceAll(' ', '\u00a0')).join(' · ');
+    chart.setAttribute('aria-valuenow', shown);
+    chart.setAttribute('aria-valuetext', text);
+  };
+  chart.setAttribute('aria-valuemin', 0);
+  chart.setAttribute('aria-valuemax', points.length - 1);
+  chart.onpointerdown = chart.onpointermove = event => select(Math.round((event.clientX - chart.getBoundingClientRect().left - left) / (width - left - right) * (points.length - 1)));
+  chart.onpointerleave = event => { if (event.pointerType === 'mouse') select(null); };
+  chart.onblur = () => select(null);
+  chart.onkeydown = event => {
+    const current = chartIndex ?? points.length - 1;
+    const next = { ArrowLeft: current - 1, ArrowDown: current - 1, ArrowRight: current + 1, ArrowUp: current + 1, PageDown: current - 30, PageUp: current + 30, Home: 0, End: points.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    select(next);
+  };
+  chart.replaceChildren(svg);
+  select(chartIndex);
 }
 
 function renderTrades(trades) {
@@ -319,7 +390,7 @@ function renderTrades(trades) {
   for (const trade of trades) {
     const row = node('tr'), timing = node('td', date(trade.entryTime));
     timing.append(node('small', `${date(trade.exitTime)} · ${trade.exitReason}`));
-    row.append(timing, node('td', money(trade.entryPrice)), node('td', money(trade.exitPrice)), node('td', money(trade.fees)), node('td', `${trade.netPnl > 0 ? '+' : ''}${money(trade.netPnl)}`, trade.netPnl > 0 ? 'positive' : trade.netPnl < 0 ? 'negative' : ''));
+    row.append(timing, node('td', `${trade.netPnl > 0 ? '+' : ''}${money(trade.netPnl)}`, trade.netPnl > 0 ? 'positive' : trade.netPnl < 0 ? 'negative' : ''), node('td', money(trade.entryPrice)), node('td', money(trade.exitPrice)), node('td', money(trade.fees)));
     body.append(row);
   }
   if (!trades.length) {
@@ -371,7 +442,8 @@ function navigate(page, focus = true) {
     else $(`nav-${key}`).removeAttribute('aria-current');
   }
   $('page-crumb').textContent = page === 'research' ? 'Research' : 'Methodology';
-  if (focus) $('main').focus();
+  if (focus) $('main').focus({ preventScroll: true });
+  window.scrollTo(0, 0);
 }
 
 async function exportEvidence() {
@@ -387,8 +459,8 @@ async function exportEvidence() {
     link.download = `strategy-lab-${run.spec.symbol}-${run.options.startDate}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notice('Evidence exported with the dataset fingerprint and a SHA-256 checksum of the report payload.');
-  } catch (error) { notice(`The evidence export failed: ${error.message}`, true); }
+    actionStatus('Evidence exported with the dataset fingerprint and a SHA-256 checksum.');
+  } catch (error) { actionStatus(`The evidence export failed: ${error.message}`); }
 }
 
 async function shareRun() {
@@ -397,13 +469,13 @@ async function shareRun() {
   url.hash = `draft=${encodeURIComponent(JSON.stringify({ v: 1, spec: lastRun.spec, options: lastRun.options }))}`;
   try {
     await navigator.clipboard.writeText(url.href);
-    notice('Remix link copied. It contains the reviewed rules and settings; recipients must run their own test.');
+    actionStatus('Remix link copied.');
   } catch {
     $('share-url').value = url.href;
     $('share-fallback').hidden = false;
     $('share-url').focus();
     $('share-url').select();
-    notice('Copy the draft link shown below the report. Recipients must rerun the test.');
+    actionStatus('Automatic copy is unavailable. Copy the selected link below.');
   }
 }
 
@@ -463,7 +535,7 @@ $('gemini-model').value = DEFAULT_GEMINI_MODEL;
 $('interpreter').addEventListener('change', updateConnection);
 for (const id of ['gemini-key', 'gemini-model']) $(id).addEventListener('input', invalidate);
 $('clear-key').addEventListener('click', () => { $('gemini-key').value = ''; invalidate(); $('gemini-key').focus(); });
-$('cancel-interpretation').addEventListener('click', () => { invalidate(); notice('Interpretation cancelled. A request already received by Google may still be billed.'); });
+$('cancel-interpretation').addEventListener('click', () => { invalidate(); showStatus('form-status', 'Interpretation cancelled. A request already received by Google may still be billed.'); });
 $('download-agent-task').addEventListener('click', () => { if (agentTask) downloadJson(agentTask, `strategy-task-${agentTask.id}.json`); });
 $('agent-result').addEventListener('input', () => invalidate(true));
 $('review-agent-result').addEventListener('click', reviewAgentResult);
